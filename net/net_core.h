@@ -37,19 +37,42 @@ typedef enum
     NET_NetworkStateType_COUNT
 } NET_NetworkStateType;
 
-typedef void NET_OnMessageEventHandlerType(uint64 connection_id, uint8* data, uint64 length);
+typedef enum
+{
+    NET_SocketType_TCP,
+    NET_SocketType_UDP
+} NET_SocketType;
+
+typedef uint16 NET_PacketFlag;
+enum
+{
+    NET_PacketFlag_Undefined,
+    NET_PacketFlag_Data,
+    NET_PacketFlag_KeepAlive,
+    NET_PacketFlag_Ack,
+};
+
+typedef struct
+{
+    uint16         connection_id;
+    uint16         frame_seq;
+    uint32         message_seq;
+    NET_PacketFlag flags;
+} NET_PacketHeader;
+
+typedef void NET_OnMessageEventHandlerType(NET_PacketHeader header, uint8* data, uint64 length);
 
 internal void net_init(NET_OnMessageEventHandlerType* on_message);
 internal void net_cleanup();
 
-internal void net_start_listening(String port);
+internal void net_start_listening(String port, NET_SocketType socket_type);
 internal void net_stop_listening();
 
-internal void net_client_connect(String address, String port);
+internal void net_client_connect(String address, String port, NET_SocketType socket_type);
 internal void net_client_disconnect();
 
 /** Sends data to through given connection, 0 means client->server */
-internal void net_send(uint64 connection_id, uint8* buffer, uint64 length);
+internal void net_send(NET_PacketHeader header, uint8* buffer, uint64 length);
 
 /** Sends data to all connected clients */
 internal void net_send_all(Buffer buffer);

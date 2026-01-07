@@ -235,6 +235,10 @@ internal int32  safe_cast_int32(int64 x);
 /** Atomic */
 #if OS_WINDOWS
 #define WIN32_LEAN_AND_MEAN
+#if OS_NET_ENABLED
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
 #include <intrin.h>
 #include <tmmintrin.h>
 #include <windows.h>

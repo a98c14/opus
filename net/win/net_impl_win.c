@@ -109,9 +109,10 @@ net_host_to_ip(Arena* arena, String address, String port)
 }
 
 internal void
-net_start_listening(String port)
+net_start_listening(String port, NET_SocketType socket_type)
 {
-    N_WIN32_Command c = {.type = N_WIN32_CommandType_StartListening};
+    N_WIN32_Command c = {.type = N_WIN32_CommandType_StartServer};
+    c.socket_type     = socket_type;
     memory_copy(c.port, port.value, port.length);
     _net_win32_command_enqueue(c);
 }
@@ -119,22 +120,16 @@ net_start_listening(String port)
 internal void
 net_stop_listening()
 {
-    N_WIN32_Command c = {.type = N_WIN32_CommandType_StopListening};
-    _net_win32_command_enqueue(c);
-}
+    N_WIN32_Command c = {.type = N_WIN32_CommandType_StopServer};
 
-internal bool32
-net_server_start()
-{
-    N_WIN32_Command c = {.type = N_WIN32_CommandType_StartListening};
     _net_win32_command_enqueue(c);
-    return true;
 }
 
 internal void
-net_client_connect(String address, String port)
+net_client_connect(String address, String port, NET_SocketType socket_type)
 {
     N_WIN32_Command c = {.type = N_WIN32_CommandType_ClientConnect};
+    c.socket_type     = socket_type;
     memory_copy(c.address, address.value, address.length);
     memory_copy(c.port, port.value, port.length);
     _net_win32_command_enqueue(c);
@@ -148,12 +143,13 @@ net_client_disconnect()
 }
 
 internal void
-net_send(uint64 connection_id, uint8* buffer, uint64 length)
+net_send(NET_PacketHeader header, uint8* buffer, uint64 length)
 {
-    N_WIN32_Command c = {.type = N_WIN32_CommandType_Send, .connection_id = connection_id};
+    N_WIN32_Command c = {.type = N_WIN32_CommandType_Send, .header = header};
     xassert(length < array_count(c.data));
-    memory_copy(c.data, buffer, length);
-    c.data_length = (int32)length;
+    memory_copy(c.data, &header, sizeof(NET_PacketHeader));
+    memory_copy(c.data + sizeof(NET_PacketHeader), buffer, length);
+    c.data_length = (int32)length + sizeof(NET_PacketHeader);
     _net_win32_command_enqueue(c);
 }
 
@@ -219,7 +215,7 @@ _net_win32_command_process(N_WIN32_Command* command)
 {
     switch (command->type)
     {
-    case N_WIN32_CommandType_StartListening:
+    case N_WIN32_CommandType_StartServer:
     {
         if (interlocked_uint32_read(&_n_win32_ctx->network_state) == NET_NetworkStateType_Listening)
         {
@@ -231,8 +227,8 @@ _net_win32_command_process(N_WIN32_Command* command)
         memory_zero(&hints, sizeof(hints));
 
         hints.ai_family   = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_protocol = IPPROTO_TCP;
+        hints.ai_socktype = command->socket_type == NET_SocketType_TCP ? SOCK_STREAM : SOCK_DGRAM;
+        hints.ai_protocol = command->socket_type == NET_SocketType_TCP ? IPPROTO_TCP : IPPROTO_UDP;
         hints.ai_flags    = AI_PASSIVE;
 
         int32 w32_result = getaddrinfo(NULL, (char*)command->port, &hints, &address_info);
@@ -276,20 +272,32 @@ _net_win32_command_process(N_WIN32_Command* command)
             return;
         }
 
-        if (listen(listening_socket, SOMAXCONN) == SOCKET_ERROR)
+        if (command->socket_type == NET_SocketType_TCP)
         {
-            _net_win32_log_wsa_error_message();
-            log_error("[NET] Listen failed");
-            closesocket(listening_socket);
-            return;
+            w32_result = listen(listening_socket, SOMAXCONN);
+
+            if (w32_result == SOCKET_ERROR)
+            {
+                _net_win32_log_wsa_error_message();
+                log_error("[NET] Listen failed");
+                closesocket(listening_socket);
+                return;
+            }
         }
 
-        N_WIN32_ReceiveThreadInfo* listen_thread_info = arena_push_struct_zero(_n_w32_perm_arena, N_WIN32_ReceiveThreadInfo);
-        listen_thread_info->listen_socket             = listening_socket;
-        os_thread_launch(_net_win32_listen_thread, listen_thread_info);
+        if (command->socket_type == NET_SocketType_TCP)
+        {
+            N_WIN32_ReceiveThreadInfo* listen_thread_info = arena_push_struct_zero(_n_w32_perm_arena, N_WIN32_ReceiveThreadInfo);
+            listen_thread_info->listen_socket             = listening_socket;
+            os_thread_launch(_net_win32_listen_thread, listen_thread_info);
+        }
+        else
+        {
+            os_thread_launch(_net_win32_udp_recv_thread, 0);
+        }
     }
     break;
-    case N_WIN32_CommandType_StopListening:
+    case N_WIN32_CommandType_StopServer:
     {
         if (!_net_win32_close_socket(_n_win32_ctx->listen_socket))
         {
@@ -331,7 +339,7 @@ _net_win32_command_process(N_WIN32_Command* command)
         N_WIN32_Connection* conn = &_n_win32_ctx->clients[connection_id];
         conn->socket             = command->socket_param;
         conn->state              = NET_ConnectionStateType_Connected;
-        conn->connection_id      = (uint64)connection_id;
+        conn->connection_id      = (uint16)connection_id;
 
         N_WIN32_ClientThreadInfo* client_thread_info = arena_push_struct_zero(_n_w32_perm_arena, N_WIN32_ClientThreadInfo);
         client_thread_info->conn                     = conn;
@@ -409,15 +417,15 @@ _net_win32_command_process(N_WIN32_Command* command)
     case N_WIN32_CommandType_MessageReceived:
     {
         log_info("[NET] Message Received! Byte Length: %d, Bytes: %s", command->data_length, command->data);
-        _n_win32_ctx->on_message(command->connection_id, command->data, command->data_length);
+        _n_win32_ctx->on_message(command->header, command->data, command->data_length);
         break;
     }
     case N_WIN32_CommandType_Send:
     {
-        N_WIN32_Connection* conn = &_n_win32_ctx->clients[command->connection_id];
+        N_WIN32_Connection* conn = &_n_win32_ctx->clients[command->header.connection_id];
         if (conn->state != NET_ConnectionStateType_Connected)
         {
-            log_error("[Net] Connection not active. Id: %llu", command->connection_id);
+            log_error("[Net] Connection not active. Id: %llu", command->header.connection_id);
             return;
         }
 
@@ -474,6 +482,44 @@ _net_win32_listen_thread(void* data)
 }
 
 internal void
+_net_win32_udp_recv_thread(void* data)
+{
+    os_thread_name_set(string("network_listen_thread"));
+
+    N_WIN32_ReceiveThreadInfo* info = (N_WIN32_ReceiveThreadInfo*)data;
+    log_info("[NET] Server started listening.");
+
+    SOCKADDR_STORAGE from;
+    int32            from_len;
+    byte             buffer[_N_WIN32_BUFFER_SIZE];
+
+    interlocked_uint32_exchange(&_n_win32_ctx->network_state, NET_NetworkStateType_Listening);
+    while (interlocked_uint32_read(&_n_win32_ctx->network_state) == NET_NetworkStateType_Listening)
+    {
+        int32 length = recvfrom(info->listen_socket, (char*)buffer, _N_WIN32_BUFFER_SIZE, 0, (SOCKADDR*)&from, &from_len);
+        log_info("[NET] Received connection request.");
+
+        if (length == SOCKET_ERROR)
+        {
+            _net_win32_log_wsa_error_message();
+            log_error("[NET] Error at `recvfrom`");
+            continue;
+        }
+
+        NET_PacketHeader header = {0};
+        memory_copy(&header, buffer, sizeof(NET_PacketHeader));
+
+        N_WIN32_Command c = {.type = N_WIN32_CommandType_MessageReceived};
+        log_info("[NET] Bytes received: %d", length);
+        c.header = header;
+        _net_win32_command_enqueue(c);
+    }
+
+    interlocked_uint32_exchange(&_n_win32_ctx->network_state, NET_NetworkStateType_Stopped);
+    log_info("[NET] Server stopped listening");
+}
+
+internal void
 _net_win32_recv_thread(void* data)
 {
     os_thread_name_set(string("network_recv_thread"));
@@ -491,8 +537,9 @@ _net_win32_recv_thread(void* data)
         if (data_length > 0)
         {
             log_info("[NET] Bytes received: %d", data_length);
-            c.connection_id = conn->connection_id;
-            c.data_length   = (uint64)data_length;
+            c.header.connection_id = conn->connection_id;
+            c.header.flags         = NET_PacketFlag_Data;
+            c.data_length          = (uint64)data_length;
             _net_win32_command_enqueue(c);
         }
         else if (data_length == 0)

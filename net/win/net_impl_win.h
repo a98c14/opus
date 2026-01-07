@@ -1,14 +1,18 @@
 #pragma once
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#define NOMINMAX
+#define _WINSOCKAPI_
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 
 #include "../net_core.h"
 
 global read_only Arena* _n_w32_perm_arena;
 global read_only Arena* _n_w32_frame_arena;
 
+#define _N_WIN32_BUFFER_SIZE         1024
 #define _N_WIN32_COMMAND_BUFFER_SIZE 512
 #define _N_WIN32_MAX_CLIENT_COUNT    64
 
@@ -28,7 +32,8 @@ typedef struct
 {
     NET_ConnectionStateType state;
     SOCKET                  socket;
-    uint64                  connection_id;
+    NET_SocketType          socket_type;
+    uint16                  connection_id;
     bool32                  should_disconnect;
 } N_WIN32_Connection;
 
@@ -53,8 +58,8 @@ typedef enum
     N_WIN32_CommandType_DisconnectConnection,
     N_WIN32_CommandType_MessageReceived,
     N_WIN32_CommandType_Send,
-    N_WIN32_CommandType_StartListening,
-    N_WIN32_CommandType_StopListening,
+    N_WIN32_CommandType_StartServer,
+    N_WIN32_CommandType_StopServer,
     N_WIN32_CommandType_ClientConnect,
     N_WIN32_CommandType_ClientDisconnect,
     N_WIN32_CommandType_COUNT,
@@ -79,11 +84,13 @@ typedef struct
     uint64 data_length;
     uint8  data[4096];
 
-    SOCKET socket_param;
-    uint64 connection_id;
+    SOCKET         socket_param;
+    NET_SocketType socket_type;
 
     uint8 address[32];
     uint8 port[4];
+
+    NET_PacketHeader header;
 } N_WIN32_Command;
 
 typedef struct
@@ -113,6 +120,7 @@ internal void   _net_win32_log_wsa_error_message();
 
 internal void _net_win32_network_main_thread(void* data);
 internal void _net_win32_listen_thread(void* data);
+internal void _net_win32_udp_recv_thread(void* data);
 internal void _net_win32_recv_thread(void* data);
 
 /** command bufer */
